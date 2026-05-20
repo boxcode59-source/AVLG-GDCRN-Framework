@@ -1,0 +1,530 @@
+# ============================================================
+# AVLG-GDCRN FULL IMPLEMENTATION
+# Attack-Conditioned Variational Latent Generator with
+# Grouped Depthwise-Separable Channel-Attention
+# Residual Network for Cyberattack Prediction
+# ============================================================
+
+import os
+import time
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder, MinMaxScaler
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+    roc_curve,
+    f1_score,
+    accuracy_score
+)
+
+from sklearn.decomposition import PCA
+
+import tensorflow as tf
+from tensorflow.keras.layers import *
+from tensorflow.keras.models import Model
+from tensorflow.keras.utils import to_categorical
+from tensorflow.keras.optimizers import Adam
+
+# ============================================================
+# OUTPUT DIRECTORY
+# ============================================================
+
+OUTPUT_DIR = "AVLG_GDCRN_RESULTS"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ============================================================
+# LOAD DATASETS
+# ============================================================
+
+print("\nLoading datasets...")
+
+df1 = pd.read_csv("CSE_CIC_IDS2018.csv")
+df2 = pd.read_csv("CIC_DDoS2019.csv")
+
+df = pd.concat([df1, df2], ignore_index=True)
+
+print("Dataset Shape:", df.shape)
+
+# ============================================================
+# PREPROCESSING
+# ============================================================
+
+print("\nPreprocessing...")
+
+# Replace infinite values
+df.replace([np.inf, -np.inf], np.nan, inplace=True)
+
+# Fill missing values
+for col in df.columns:
+    if df[col].dtype == 'object':
+        df[col].fillna(df[col].mode()[0], inplace=True)
+    else:
+        df[col].fillna(df[col].median(), inplace=True)
+
+# Label column
+label_col = df.columns[-1]
+
+# Encode categorical columns
+categorical_cols = df.select_dtypes(include=['object']).columns.tolist()
+
+for col in categorical_cols:
+    if col != label_col:
+        df = pd.get_dummies(df, columns=[col])
+
+# Encode labels
+le = LabelEncoder()
+df[label_col] = le.fit_transform(df[label_col])
+
+# Separate X and y
+X = df.drop(label_col, axis=1).values
+y = df[label_col].values
+
+# Normalize
+scaler = MinMaxScaler()
+X = scaler.fit_transform(X)
+
+# ============================================================
+# TEMPORAL WINDOWING
+# ============================================================
+
+print("\nTemporal Windowing...")
+
+WINDOW_SIZE = 10
+
+X_windows = []
+y_windows = []
+
+for i in range(0, len(X) - WINDOW_SIZE, WINDOW_SIZE):
+
+    window = X[i:i+WINDOW_SIZE]
+
+    stats = np.concatenate([
+        np.mean(window, axis=0),
+        np.std(window, axis=0),
+        np.min(window, axis=0),
+        np.max(window, axis=0)
+    ])
+
+    X_windows.append(stats)
+    y_windows.append(y[i])
+
+X_windows = np.array(X_windows)
+y_windows = np.array(y_windows)
+
+print("Windowed Shape:", X_windows.shape)
+
+# ============================================================
+# TRAIN TEST SPLIT
+# ============================================================
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X_windows,
+    y_windows,
+    test_size=0.15,
+    stratify=y_windows,
+    random_state=42
+)
+
+X_train, X_val, y_train, y_val = train_test_split(
+    X_train,
+    y_train,
+    test_size=0.15,
+    stratify=y_train,
+    random_state=42
+)
+
+NUM_CLASSES = len(np.unique(y_train))
+
+y_train_cat = to_categorical(y_train, NUM_CLASSES)
+y_val_cat = to_categorical(y_val, NUM_CLASSES)
+y_test_cat = to_categorical(y_test, NUM_CLASSES)
+
+# ============================================================
+# AVLG - CONDITIONAL VARIATIONAL AUTOENCODER
+# ============================================================
+
+print("\nBuilding AVLG...")
+
+INPUT_DIM = X_train.shape[1]
+LATENT_DIM = 32
+
+# Encoder
+inputs = Input(shape=(INPUT_DIM,))
+labels = Input(shape=(NUM_CLASSES,))
+
+concat = Concatenate()([inputs, labels])
+
+h = Dense(256, activation='relu')(concat)
+h = Dense(128, activation='relu')(h)
+
+z_mean = Dense(LATENT_DIM)(h)
+z_log_var = Dense(LATENT_DIM)(h)
+
+def sampling(args):
+    z_mean, z_log_var = args
+    epsilon = tf.random.normal(shape=(tf.shape(z_mean)[0], LATENT_DIM))
+    return z_mean + tf.exp(0.5 * z_log_var) * epsilon
+
+z = Lambda(sampling)([z_mean, z_log_var])
+
+# Decoder
+latent_inputs = Concatenate()([z, labels])
+
+decoder_h = Dense(128, activation='relu')(latent_inputs)
+decoder_h = Dense(256, activation='relu')(decoder_h)
+
+outputs = Dense(INPUT_DIM, activation='sigmoid')(decoder_h)
+
+# VAE model
+vae = Model([inputs, labels], outputs)
+
+# Loss
+reconstruction_loss = tf.reduce_mean(
+    tf.keras.losses.mse(inputs, outputs)
+)
+
+kl_loss = -0.5 * tf.reduce_mean(
+    1 + z_log_var - tf.square(z_mean) - tf.exp(z_log_var)
+)
+
+vae_loss = reconstruction_loss + kl_loss
+
+vae.add_loss(vae_loss)
+
+vae.compile(optimizer=Adam(1e-3))
+
+vae.summary()
+
+# Train AVLG
+vae.fit(
+    [X_train, y_train_cat],
+    X_train,
+    epochs=20,
+    batch_size=256,
+    validation_data=([X_val, y_val_cat], X_val)
+)
+
+# ============================================================
+# SYNTHETIC SAMPLE GENERATION
+# ============================================================
+
+print("\nGenerating Synthetic Samples...")
+
+synthetic_samples = []
+synthetic_labels = []
+
+for cls in range(NUM_CLASSES):
+
+    idx = np.where(y_train == cls)[0]
+
+    if len(idx) < 500:
+
+        num_generate = 500 - len(idx)
+
+        z_random = np.random.normal(size=(num_generate, LATENT_DIM))
+
+        label_vec = np.zeros((num_generate, NUM_CLASSES))
+        label_vec[:, cls] = 1
+
+        decoder_input = np.concatenate([z_random, label_vec], axis=1)
+
+        decoder_model_input = Input(shape=(LATENT_DIM + NUM_CLASSES,))
+        x = vae.layers[-3](decoder_model_input)
+        x = vae.layers[-2](x)
+        decoder_output = vae.layers[-1](x)
+
+        decoder_model = Model(decoder_model_input, decoder_output)
+
+        generated = decoder_model.predict(decoder_input)
+
+        synthetic_samples.append(generated)
+        synthetic_labels.append(np.full(num_generate, cls))
+
+if len(synthetic_samples) > 0:
+    synthetic_samples = np.vstack(synthetic_samples)
+    synthetic_labels = np.concatenate(synthetic_labels)
+
+    X_train_aug = np.vstack([X_train, synthetic_samples])
+    y_train_aug = np.concatenate([y_train, synthetic_labels])
+
+else:
+    X_train_aug = X_train
+    y_train_aug = y_train
+
+# ============================================================
+# CSPM FEATURE SELECTION
+# ============================================================
+
+print("\nApplying CSPM...")
+
+pca = PCA(n_components=0.95)
+
+X_train_cspm = pca.fit_transform(X_train_aug)
+X_test_cspm = pca.transform(X_test)
+X_val_cspm = pca.transform(X_val)
+
+FRR = X_train_cspm.shape[1] / X_train_aug.shape[1]
+
+print("Feature Retention Ratio:", FRR)
+
+# ============================================================
+# GDCRN MODEL
+# ============================================================
+
+print("\nBuilding GDCRN...")
+
+X_train_cspm = np.expand_dims(X_train_cspm, axis=2)
+X_test_cspm = np.expand_dims(X_test_cspm, axis=2)
+X_val_cspm = np.expand_dims(X_val_cspm, axis=2)
+
+input_shape = X_train_cspm.shape[1:]
+
+inputs = Input(shape=input_shape)
+
+# Depthwise Separable Block
+x = SeparableConv1D(
+    64,
+    kernel_size=3,
+    padding='same',
+    activation='relu'
+)(inputs)
+
+x = BatchNormalization()(x)
+
+# Channel Attention
+se = GlobalAveragePooling1D()(x)
+se = Dense(16, activation='relu')(se)
+se = Dense(64, activation='sigmoid')(se)
+se = Reshape((1, 64))(se)
+
+x = Multiply()([x, se])
+
+# Residual
+shortcut = Conv1D(64, kernel_size=1, padding='same')(inputs)
+
+x = Add()([x, shortcut])
+
+x = Activation('relu')(x)
+
+x = GlobalAveragePooling1D()(x)
+
+x = Dense(128, activation='relu')(x)
+x = Dropout(0.3)(x)
+
+outputs = Dense(NUM_CLASSES, activation='softmax')(x)
+
+model = Model(inputs, outputs)
+
+model.compile(
+    optimizer=Adam(1e-3),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+model.summary()
+
+# ============================================================
+# TRAINING
+# ============================================================
+
+print("\nTraining GDCRN...")
+
+start_train = time.time()
+
+history = model.fit(
+    X_train_cspm,
+    to_categorical(y_train_aug, NUM_CLASSES),
+    validation_data=(X_val_cspm, y_val_cat),
+    epochs=25,
+    batch_size=256
+)
+
+train_time = time.time() - start_train
+
+# ============================================================
+# TESTING
+# ============================================================
+
+print("\nTesting...")
+
+start_infer = time.time()
+
+y_pred_prob = model.predict(X_test_cspm)
+y_pred = np.argmax(y_pred_prob, axis=1)
+
+infer_time = (time.time() - start_infer) / len(X_test)
+
+# ============================================================
+# METRICS
+# ============================================================
+
+accuracy = accuracy_score(y_test, y_pred)
+
+f1 = f1_score(y_test, y_pred, average='weighted')
+
+auc = roc_auc_score(
+    y_test_cat,
+    y_pred_prob,
+    multi_class='ovr'
+)
+
+cm = confusion_matrix(y_test, y_pred)
+
+FP = cm.sum(axis=0) - np.diag(cm)
+TN = cm.sum() - (FP + cm.sum(axis=1) - np.diag(cm) + np.diag(cm))
+
+FPR = np.mean(FP / (FP + TN))
+
+Detection_Rate = np.mean(np.diag(cm) / np.sum(cm, axis=1))
+
+# ============================================================
+# PRINT RESULTS
+# ============================================================
+
+print("\n==============================")
+print("Accuracy:", accuracy)
+print("F1-Score:", f1)
+print("AUC:", auc)
+print("False Positive Rate:", FPR)
+print("Detection Rate:", Detection_Rate)
+print("Feature Retention Ratio:", FRR)
+print("Inference Time:", infer_time)
+print("==============================")
+
+# ============================================================
+# SAVE METRICS
+# ============================================================
+
+results = pd.DataFrame({
+    'Metric': [
+        'Accuracy',
+        'F1-Score',
+        'AUC',
+        'FPR',
+        'Detection Rate',
+        'FRR',
+        'Inference Time'
+    ],
+    'Value': [
+        accuracy,
+        f1,
+        auc,
+        FPR,
+        Detection_Rate,
+        FRR,
+        infer_time
+    ]
+})
+
+results.to_excel(
+    os.path.join(OUTPUT_DIR, "Performance_Metrics.xlsx"),
+    index=False
+)
+
+# ============================================================
+# CONFUSION MATRIX PLOT
+# ============================================================
+
+plt.figure(figsize=(10, 8))
+
+plt.imshow(cm, cmap='Blues')
+
+plt.title("Confusion Matrix")
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+
+plt.colorbar()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "Confusion_Matrix.png"),
+    dpi=300,
+    bbox_inches='tight'
+)
+
+plt.close()
+
+# ============================================================
+# ROC CURVE
+# ============================================================
+
+plt.figure(figsize=(8, 6))
+
+for i in range(NUM_CLASSES):
+
+    fpr, tpr, _ = roc_curve(
+        y_test_cat[:, i],
+        y_pred_prob[:, i]
+    )
+
+    plt.plot(fpr, tpr, label=f"Class {i}")
+
+plt.plot([0,1],[0,1],'k--')
+
+plt.xlabel("False Positive Rate")
+plt.ylabel("True Positive Rate")
+plt.title("ROC Curve")
+plt.legend()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "ROC_Curve.png"),
+    dpi=300,
+    bbox_inches='tight'
+)
+
+plt.close()
+
+# ============================================================
+# TRAINING GRAPH
+# ============================================================
+
+plt.figure(figsize=(8, 6))
+
+plt.plot(history.history['accuracy'], label='Train Accuracy')
+plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
+
+plt.xlabel("Epoch")
+plt.ylabel("Accuracy")
+plt.title("Training Accuracy")
+
+plt.legend()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "Training_Accuracy.png"),
+    dpi=300,
+    bbox_inches='tight'
+)
+
+plt.close()
+
+# ============================================================
+# CLASSIFICATION REPORT
+# ============================================================
+
+report = classification_report(
+    y_test,
+    y_pred,
+    target_names=le.classes_,
+    output_dict=True
+)
+
+report_df = pd.DataFrame(report).transpose()
+
+report_df.to_excel(
+    os.path.join(OUTPUT_DIR, "Classification_Report.xlsx")
+)
+
+# ============================================================
+# SAVE MODEL
+# ============================================================
+
+model.save(
+    os.path.join(OUTPUT_DIR, "AVLG_GDCRN_Model.h5")
+)
+
+print("\nALL RESULTS SAVED SUCCESSFULLY")
+print("OUTPUT DIRECTORY:", OUTPUT_DIR)
